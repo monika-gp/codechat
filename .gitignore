@@ -1,2 +1,4 @@
 node_modules/
 .env
+backend/eval/results/
+backend/eval/.embed-cache.json

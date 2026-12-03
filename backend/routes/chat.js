@@ -41,7 +41,7 @@ router.post('/', requireAuth, async (req, res) => {
       .map(m => `Q: ${m.question}\nA: ${m.answer}`)
       .join('\n\n');
 
-    const relevantChunks = await retrieveRelevantChunks(codeFileId, question);
+    const relevantChunks = await retrieveRelevantChunks(file, question);
     const contextText = relevantChunks.map(c => `[${c.label}]\n${c.content}`).join('\n\n');
 
     const model = genAI.getGenerativeModel({ model: 'gemini-flash-lite-latest' });

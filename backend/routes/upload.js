@@ -58,8 +58,10 @@ router.post('/', requireAuth, (req, res, next) => {
 
     const chunks = chunkCode(content);
     const chunkDocs = [];
+    let chunksWithoutEmbedding = 0;
     for (const chunk of chunks) {
       const embedding = await embedText(chunk.content);
+      if (!embedding) chunksWithoutEmbedding++;
       chunkDocs.push({
         codeFile: codeFile._id,
         user: req.userId,
@@ -70,7 +72,7 @@ router.post('/', requireAuth, (req, res, next) => {
     }
     await CodeChunk.insertMany(chunkDocs);
 
-    res.status(201).json({ id: codeFile._id, filename: codeFile.filename, project: codeFile.project, chunksCreated: chunkDocs.length });
+    res.status(201).json({ id: codeFile._id, filename: codeFile.filename, project: codeFile.project, chunksCreated: chunkDocs.length, chunksWithoutEmbedding });
   } catch (err) {
     console.error(err);
     if (err.name === 'CastError') {
