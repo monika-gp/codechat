@@ -11,6 +11,9 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [filesLoading, setFilesLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [repoUrl, setRepoUrl] = useState('');
+  const [importMsg, setImportMsg] = useState('');
+  const [importing, setImporting] = useState(false);
   const navigate = useNavigate();
 
   const token = localStorage.getItem('token');
@@ -57,6 +60,32 @@ export default function Home() {
     }
     setUploading(false);
     loadFiles();
+  };
+
+  const handleImport = async (e) => {
+    e.preventDefault();
+    if (!repoUrl.trim() || importing) return;
+    setImporting(true);
+    setImportMsg('downloading repo…');
+    try {
+      const { data } = await api.post('/github/import', { url: repoUrl.trim() }, authHeader);
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const st = (await api.get(`/github/status/${data.jobId}`, authHeader)).data;
+        if (st.status === 'error') throw new Error(st.message);
+        if (st.status === 'done') {
+          setImportMsg(st.truncated ? `imported (first ${st.filesTotal} files only)` : 'imported');
+          break;
+        }
+        setImportMsg(`indexing ${st.chunksDone}/${st.chunksTotal || '…'} chunks`);
+      }
+      setRepoUrl('');
+      loadFiles();
+    } catch (err) {
+      setImportMsg(err.response?.data?.message || err.message || 'import failed');
+    } finally {
+      setImporting(false);
+    }
   };
 
   const selectFile = async (file) => {
@@ -163,6 +192,16 @@ export default function Home() {
               <input type="file" onChange={handleUpload} multiple webkitdirectory="" hidden disabled={uploading} />
             </label>
           </div>
+          <form className="repo-row" onSubmit={handleImport}>
+            <input
+              value={repoUrl}
+              onChange={(e) => setRepoUrl(e.target.value)}
+              placeholder="github.com/owner/repo"
+              disabled={importing}
+            />
+            <button type="submit" disabled={importing || !repoUrl.trim()}>{importing ? '…' : 'import'}</button>
+          </form>
+          {importMsg && <div className="repo-msg">{importMsg}</div>}
         </aside>
 
         <main className="chat-panel">
