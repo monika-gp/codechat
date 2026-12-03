@@ -94,6 +94,15 @@ export default function Home() {
     setMessages(res.data);
   };
 
+  // Clicking a project name chats with the whole project. The chat history is saved under the
+  // project's first file, and the backend already searches every file of the project.
+  const selectProject = async (project, projectFiles) => {
+    const anchor = projectFiles[0];
+    setActiveFile({ ...anchor, projectMode: true });
+    const res = await api.get(`/chat/${anchor._id}`, authHeader);
+    setMessages(res.data);
+  };
+
   const handleAsk = async (e) => {
     e.preventDefault();
     if (!question.trim() || !activeFile) return;
@@ -164,13 +173,19 @@ export default function Home() {
               ).map(([project, projectFiles]) => (
                 <div key={project} className="project-group">
                   <div className="project-label-row">
-                    <span className="project-label">{project}</span>
+                    <span
+                      className={`project-label ${project !== 'Uploads' ? 'clickable' : ''} ${activeFile?.projectMode && activeFile.project === project ? 'active' : ''}`}
+                      onClick={project !== 'Uploads' ? () => selectProject(project, projectFiles) : undefined}
+                      title={project !== 'Uploads' ? 'chat with the whole project' : undefined}
+                    >
+                      {project}
+                    </span>
                     <button className="delete-btn" onClick={(e) => handleDeleteProject(e, project)}>&times;</button>
                   </div>
                   {projectFiles.map(f => (
                     <div
                       key={f._id}
-                      className={`file-item ${activeFile?._id === f._id ? 'active' : ''}`}
+                      className={`file-item ${activeFile?._id === f._id && !activeFile.projectMode ? 'active' : ''}`}
                       onClick={() => selectFile(f)}
                     >
                       <span className="file-dot" />
@@ -208,18 +223,18 @@ export default function Home() {
           {!activeFile ? (
             <div className="empty-state">
               <div className="empty-state-icon">&gt;_</div>
-              select or upload a file to start
+              select a file or project, or import a repo, to start
             </div>
           ) : (
             <>
-              <div className="chat-header">codechat &mdash; {activeFile.filename}</div>
+              <div className="chat-header">codechat &mdash; {activeFile.projectMode ? `${activeFile.project} (whole project)` : activeFile.filename}</div>
               <div className="chat-messages">
                 {messages.map((m, i) => (
                   <div key={i} className="message-pair">
                     <div className="chat-question">&gt; {m.question}</div>
                     <div className="chat-answer">
                       <div className="markdown-answer"><ReactMarkdown>{m.answer}</ReactMarkdown></div>
-                      {m.sources && <div className="chat-source">from {activeFile.filename} : {m.sources.join(', ')}</div>}
+                      {m.sources && <div className="chat-source">from {m.sources.join(', ')}</div>}
                     </div>
                   </div>
                 ))}
