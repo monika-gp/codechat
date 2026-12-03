@@ -6,6 +6,7 @@
  *   node eval/run.js --validate           check every expected line range against the source, then exit
  *   node eval/run.js --modes keyword      keyword only (works offline, no API key)
  *   node eval/run.js --snapshot           (once) freeze the source at the commit in questions.json into eval/corpus/
+ *   node eval/run.js --chunkers fixed    only one chunker (default: fixed,smart)
  *   node eval/run.js --live               run against the current source files instead of the frozen corpus
  *   node eval/run.js --misses rrf         print questions where the first hit is below rank 3 for that mode
  *
@@ -32,7 +33,8 @@ const { execSync, execFileSync } = require('child_process');
 // Load .env BEFORE anything requires embedder.js (it reads the API key at require time).
 try { require('dotenv').config({ path: path.join(__dirname, '..', '.env') }); } catch (_) {}
 
-const chunkCode = require('../utils/chunker');
+const chunkerModule = require('../utils/chunker');
+const CHUNKERS = { fixed: chunkerModule.fixed, smart: chunkerModule.smart };
 const { buildBM25, rrf } = require('../utils/search'); // same code the real retriever uses
 
 const LIVE_ROOT = path.join(__dirname, '..', '..');
@@ -64,12 +66,12 @@ function listFiles() {
   return SCAN_DIRS.flatMap((d) => walk(path.join(ROOT, d))).sort();
 }
 
-function buildChunks(files) {
+function buildChunks(files, chunkFn) {
   const chunks = [];
   for (const abs of files) {
     const rel = path.relative(ROOT, abs).split(path.sep).join('/');
     const content = fs.readFileSync(abs, 'utf8');
-    for (const c of chunkCode(content)) {
+    for (const c of chunkFn(content)) {
       // New chunkers can return startLine/endLine directly; the old one only has a "lines a-b" label.
       const m = /lines (\d+)-(\d+)/.exec(c.label || '');
       const start = c.startLine ?? (m && +m[1]);
@@ -120,6 +122,9 @@ const NEEDS_EMBED = new Set(['embedding', 'combined', 'rrf', 'rrf_bm25']);
 
 const overlaps = (c, e) => c.file === e.file && c.start <= e.end && e.start <= c.end;
 
+// The chunk holds the WHOLE expected range, so the model sees all the code it needs.
+const fullHit = (c, e) => c.file === e.file && c.start <= e.start && c.end >= e.end;
+
 function firstHitRank(ranked, expected) {
   for (let i = 0; i < ranked.length; i++) {
     if (expected.some((e) => overlaps(ranked[i], e))) return i + 1;
@@ -132,6 +137,7 @@ function metrics(rows) {
   const out = {};
   for (const k of KS) out[`hit@${k}`] = rows.filter((r) => r.rank && r.rank <= k).length / rows.length;
   out['MRR@10'] = rows.reduce((s, r) => s + (r.rank && r.rank <= 10 ? 1 / r.rank : 0), 0) / rows.length;
+  out['full@3'] = rows.filter((r) => r.full3).length / rows.length;
   return out;
 }
 
@@ -147,10 +153,10 @@ function report(results, questions, modes, missMode) {
   const table = {};
   printTable(
     `Overall (${questions.length} questions)`,
-    'mode'.padEnd(12) + KS.map((k) => `hit@${k}`.padStart(7)).join('') + 'MRR@10'.padStart(9),
+    'mode'.padEnd(12) + KS.map((k) => `hit@${k}`.padStart(7)).join('') + 'MRR@10'.padStart(9) + 'full@3'.padStart(8),
     modes.map((m) => {
       table[m] = metrics(results[m]);
-      return m.padEnd(12) + KS.map((k) => pct(table[m][`hit@${k}`]).padStart(7)).join('') + table[m]['MRR@10'].toFixed(2).padStart(9);
+      return m.padEnd(12) + KS.map((k) => pct(table[m][`hit@${k}`]).padStart(7)).join('') + table[m]['MRR@10'].toFixed(2).padStart(9) + pct(table[m]['full@3']).padStart(8);
     })
   );
 
@@ -235,38 +241,20 @@ function commitWarning(expected) {
   }
 }
 
-// ---------- main ----------
-function parseArgs(argv) {
-  const a = {};
-  for (let i = 0; i < argv.length; i++) {
-    if (!argv[i].startsWith('--')) continue;
-    const key = argv[i].slice(2);
-    const next = argv[i + 1];
-    a[key] = next && !next.startsWith('--') ? (i++, next) : true;
+function printComparison(all, names, modes) {
+  const cols = ['hit@3', 'MRR@10', 'full@3'];
+  console.log('\n==== Chunker comparison ====');
+  console.log('mode'.padEnd(12) + cols.map((c) => names.map((n) => `${c} ${n}`.padStart(14)).join('')).join(''));
+  for (const m of modes) {
+    console.log(m.padEnd(12) + cols.map((c) => names.map((n) => {
+      const v = all[n].summary.table[m][c];
+      return (c === 'MRR@10' ? v.toFixed(2) : pct(v).trim()).padStart(14);
+    }).join('')).join(''));
   }
-  return a;
 }
 
-(async () => {
-  const args = parseArgs(process.argv.slice(2));
-  const { commit, questions } = JSON.parse(fs.readFileSync(path.join(__dirname, 'questions.json'), 'utf8'));
-  if (args.snapshot) return snapshot(commit);
-  if (!args.live && !fs.existsSync(CORPUS_DIR)) {
-    throw new Error('No frozen corpus yet. Run once:  node eval/run.js --snapshot');
-  }
-  ROOT = args.live ? LIVE_ROOT : CORPUS_DIR;
-  const head = args.live ? commitWarning(commit) : commit;
-  if (args.validate) return validate(questions);
-
-  const files = listFiles();
-  const chunks = buildChunks(files);
-  console.log(`Corpus: ${files.length} files, ${chunks.length} chunks (${args.live ? 'LIVE source' : `frozen at ${commit}`}, embedding tag: ${EMBED_TAG})`);
-
-  const modes = String(args.modes || 'keyword,embedding,combined,rrf,bm25,rrf_bm25').split(',');
-  for (const m of modes) if (!MODES[m]) throw new Error(`Unknown mode "${m}". Choose from: ${Object.keys(MODES).join(', ')}`);
-  const needEmbed = modes.some((m) => NEEDS_EMBED.has(m));
+async function evaluate(chunks, questions, modes, needEmbed, args) {
   const bm25 = buildBM25(chunks.map((c) => c.content));
-
   let chunkVecs = null;
   if (needEmbed) {
     console.log('Embedding chunks (cached after the first run)...');
@@ -292,6 +280,7 @@ function parseArgs(argv) {
         id: q.id,
         type: q.type,
         rank: firstHitRank(ranked, q.expected),
+        full3: ranked.slice(0, 3).some((c) => q.expected.some((e) => fullHit(c, e))),
         top: ranked.slice(0, 3).map((c) => `${c.file}:${c.start}-${c.end}`),
       });
     }
@@ -299,11 +288,57 @@ function parseArgs(argv) {
 
   const missMode = args.misses === true ? 'combined' : args.misses || (modes.includes('combined') ? 'combined' : modes[0]);
   const summary = report(results, questions, modes, missMode);
+  return { chunks: chunks.length, summary, results };
+}
+
+// ---------- main ----------
+function parseArgs(argv) {
+  const a = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (!argv[i].startsWith('--')) continue;
+    const key = argv[i].slice(2);
+    const next = argv[i + 1];
+    a[key] = next && !next.startsWith('--') ? (i++, next) : true;
+  }
+  return a;
+}
+
+(async () => {
+  const args = parseArgs(process.argv.slice(2));
+  const { commit, questions } = JSON.parse(fs.readFileSync(path.join(__dirname, 'questions.json'), 'utf8'));
+  if (args.snapshot) return snapshot(commit);
+  if (!args.live && !fs.existsSync(CORPUS_DIR)) {
+    throw new Error('No frozen corpus yet. Run once:  node eval/run.js --snapshot');
+  }
+  ROOT = args.live ? LIVE_ROOT : CORPUS_DIR;
+  const head = args.live ? commitWarning(commit) : commit;
+  if (args.validate) return validate(questions);
+
+  const files = listFiles();
+  const modes = String(args.modes || 'keyword,embedding,combined,rrf,bm25,rrf_bm25').split(',');
+  for (const m of modes) if (!MODES[m]) throw new Error(`Unknown mode "${m}". Choose from: ${Object.keys(MODES).join(', ')}`);
+  const needEmbed = modes.some((m) => NEEDS_EMBED.has(m));
+
+  const chunkerNames = String(args.chunkers || 'fixed,smart').split(',');
+  for (const n of chunkerNames) {
+    if (typeof CHUNKERS[n] !== 'function') {
+      throw new Error(`Chunker "${n}" not available. Choose from fixed, smart. (Is utils/chunker.js the new version?)`);
+    }
+  }
+
+  const all = {};
+  for (const name of chunkerNames) {
+    const chunks = buildChunks(files, CHUNKERS[name]);
+    const avg = Math.round(chunks.reduce((sum, c) => sum + (c.end - c.start + 1), 0) / chunks.length);
+    console.log(`\n==== chunker: ${name} | ${files.length} files, ${chunks.length} chunks, avg ${avg} lines | ${args.live ? 'LIVE source' : `frozen at ${commit}`} | embedding tag: ${EMBED_TAG} ====`);
+    all[name] = await evaluate(chunks, questions, modes, needEmbed, args);
+  }
+  if (chunkerNames.length > 1) printComparison(all, chunkerNames, modes);
 
   const outDir = path.join(__dirname, 'results');
   fs.mkdirSync(outDir, { recursive: true });
   const outFile = path.join(outDir, `${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-  fs.writeFileSync(outFile, JSON.stringify({ commit: head, embedTag: EMBED_TAG, corpus: { files: files.length, chunks: chunks.length }, summary, results }, null, 2));
+  fs.writeFileSync(outFile, JSON.stringify({ commit: head, embedTag: EMBED_TAG, files: files.length, chunkers: all }, null, 2));
   console.log(`\nSaved ${path.relative(path.join(__dirname, '..'), outFile)}`);
 })().catch((e) => {
   console.error(e.message);
